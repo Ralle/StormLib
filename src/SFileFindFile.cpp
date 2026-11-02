@@ -12,6 +12,9 @@
 #include "StormLib.h"
 #include "StormCommon.h"
 
+#include <algorithm>
+#include <vector>
+
 //-----------------------------------------------------------------------------
 // Private structure used for file search (search handle)
 
@@ -23,6 +26,7 @@ struct TMPQSearch
     DWORD  dwSearchTableItems;          // Number of items in the search table
     DWORD  dwNextIndex;                 // Next file index to be checked
     DWORD  dwFlagMask;                  // For checking flag mask
+    LPBYTE pbFakeEntries;               // Per file-table flag: known fake, don't read it
     char   szSearchMask[1];             // Search mask (variable length)
 };
 
@@ -203,6 +207,68 @@ static TFileEntry * FindPatchEntry(TMPQArchive * ha, TFileEntry * pFileEntry)
     return pPatchEntry;
 }
 
+//-----------------------------------------------------------------------------
+// Fake entries planted by map protectors
+//
+// Protectors add tens of thousands of fake entries claiming up to the whole archive,
+// and guessing a nameless entry's type normally reads all of its data, so a search
+// can read hundreds of gigabytes out of a 100 MB file. Real files never overlap, so
+// overlaps give such an archive away. There, rule entries out by reading only their
+// start first. Whatever survives takes the normal path, so results don't change.
+
+static bool ArchiveHasOverlappingEntries(TMPQArchive * ha)
+{
+    std::vector<DWORD> Entries;
+
+    for(DWORD i = 0; i < ha->dwFileTableSize; i++)
+    {
+        if((ha->pFileTable[i].dwFlags & MPQ_FILE_EXISTS) && ha->pFileTable[i].dwCmpSize != 0)
+            Entries.push_back(i);
+    }
+    std::sort(Entries.begin(), Entries.end(), [ha](DWORD a, DWORD b) {
+        return ha->pFileTable[a].ByteOffset < ha->pFileTable[b].ByteOffset;
+    });
+
+    ULONGLONG End = 0;
+    for(DWORD i : Entries)
+    {
+        if(ha->pFileTable[i].ByteOffset < End)
+            return true;
+        End = std::max(End, ha->pFileTable[i].ByteOffset + ha->pFileTable[i].dwCmpSize);
+    }
+    return false;
+}
+
+static void FindFakeEntries(TMPQSearch * hs, TMPQArchive * ha)
+{
+    if(!ArchiveHasOverlappingEntries(ha) || (hs->pbFakeEntries = STORM_ALLOC(BYTE, ha->dwFileTableSize)) == NULL)
+        return;
+    memset(hs->pbFakeEntries, 0, ha->dwFileTableSize);
+
+    for(DWORD i = 0; i < ha->dwFileTableSize; i++)
+    {
+        TFileEntry * pFileEntry = ha->pFileTable + i;
+        HANDLE hFile = NULL;
+        char szName[MAX_PATH];
+
+        if((pFileEntry->dwFlags & MPQ_FILE_EXISTS) == 0 || pFileEntry->szFileName != NULL)
+            continue;
+
+        // A small single-unit entry is cheap to read. A sectored one isn't, however small
+        // it claims to be: its sector table can claim any size.
+        if((pFileEntry->dwFlags & MPQ_FILE_SINGLE_UNIT) && pFileEntry->dwCmpSize <= HEADER_PROBE_BYTES)
+            continue;
+
+        StringCreatePseudoFileName(szName, _countof(szName), i, "xxx");
+        if(SFileOpenFileEx((HANDLE)ha, szName, SFILE_OPEN_BASE_FILE, &hFile))
+        {
+            if(EntryCannotHaveKnownHeader(hFile))
+                hs->pbFakeEntries[i] = 1;
+            SFileCloseFile(hFile);
+        }
+    }
+}
+
 static bool DoMPQSearch_FileEntry(
     TMPQSearch * hs,
     SFILE_FIND_DATA * lpFindFileData,
@@ -241,7 +307,14 @@ static bool DoMPQSearch_FileEntry(
 
             // Get the file name. If it's not known, we will create pseudo-name
             szFileName = pFileEntry->szFileName;
-            if(szFileName == NULL)
+            if(szFileName == NULL && hs->pbFakeEntries != NULL && hs->pbFakeEntries[dwBlockIndex])
+            {
+                // Ruled out: it stays listed under its generic name, without reading it
+                StringCreatePseudoFileName(szNameBuff, _countof(szNameBuff), dwBlockIndex, "xxx");
+                szFileName = szNameBuff;
+                nPrefixLength = 0;
+            }
+            else if(szFileName == NULL)
             {
                 // Open the file by its pseudo-name.
                 StringCreatePseudoFileName(szNameBuff, _countof(szNameBuff), dwBlockIndex, "xxx");
@@ -377,6 +450,8 @@ static void FreeMPQSearch(TMPQSearch *& hs)
     {
         if(hs->pSearchTable != NULL)
             STORM_FREE(hs->pSearchTable);
+        if(hs->pbFakeEntries != NULL)
+            STORM_FREE(hs->pbFakeEntries);
         STORM_FREE(hs);
         hs = NULL;
     }
@@ -419,6 +494,8 @@ HANDLE WINAPI SFileFindFirstFile(HANDLE hMpq, const char * szMask, SFILE_FIND_DA
         strcpy(hs->szSearchMask, szMask);
         hs->dwFlagMask = MPQ_FILE_EXISTS;
         hs->ha = ha;
+        if(ha->haPatch == NULL)
+            FindFakeEntries(hs, ha);
 
         // If the archive is patched archive, we have to create a merge table
         // to prevent files being repeated
