@@ -12,6 +12,12 @@
 #include "StormLib.h"
 #include "StormCommon.h"
 
+#ifdef __SYS_ZLIB
+  #include <zlib.h>
+#else
+  #include "zlib/zlib.h"
+#endif
+
 //-----------------------------------------------------------------------------
 // Local functions
 
@@ -542,6 +548,22 @@ static TFileHeader2Ext data2ext[] =
     {0, 0, 0, 0, NULL}                                          // Terminator
 };
 
+// The known file type with these first 8 bytes, or NULL
+static const char * FindExtensionForHeader(DWORD FirstBytes[2])
+{
+    // Make sure that the array is properly BSWAP-ed
+    BSWAP_ARRAY32_UNSIGNED(FirstBytes, sizeof(DWORD) * 2);
+
+    // Try to guess file extension from those 2 DWORDs
+    for(size_t i = 0; data2ext[i].szExt != NULL; i++)
+    {
+        if((FirstBytes[0] & data2ext[i].dwOffset00Mask) == data2ext[i].dwOffset00Data &&
+           (FirstBytes[1] & data2ext[i].dwOffset04Mask) == data2ext[i].dwOffset04Data)
+            return data2ext[i].szExt;
+    }
+    return NULL;
+}
+
 static DWORD CreatePseudoFileName(HANDLE hFile, TFileEntry * pFileEntry, char * szFileName)
 {
     TMPQFile * hf = (TMPQFile *)hFile;  // MPQ File handle
@@ -558,30 +580,116 @@ static DWORD CreatePseudoFileName(HANDLE hFile, TFileEntry * pFileEntry, char * 
     // If we read at least 8 bytes
     if(dwBytesRead == sizeof(FirstBytes))
     {
-        // Make sure that the array is properly BSWAP-ed
-        BSWAP_ARRAY32_UNSIGNED(FirstBytes, sizeof(FirstBytes));
-
-        // Try to guess file extension from those 2 DWORDs
-        for(size_t i = 0; data2ext[i].szExt != NULL; i++)
+        const char * szExt = FindExtensionForHeader(FirstBytes);
+        if(szExt != NULL)
         {
-            if((FirstBytes[0] & data2ext[i].dwOffset00Mask) == data2ext[i].dwOffset00Data &&
-               (FirstBytes[1] & data2ext[i].dwOffset04Mask) == data2ext[i].dwOffset04Data)
-            {
-                // Format the pseudo-name
-                StringCreatePseudoFileName(szPseudoName, _countof(szPseudoName), (unsigned int)(pFileEntry - hf->ha->pFileTable), data2ext[i].szExt);
+            // Format the pseudo-name
+            StringCreatePseudoFileName(szPseudoName, _countof(szPseudoName), (unsigned int)(pFileEntry - hf->ha->pFileTable), szExt);
 
-                // Save the pseudo-name in the file entry as well
-                AllocateFileName(hf->ha, pFileEntry, szPseudoName);
+            // Save the pseudo-name in the file entry as well
+            AllocateFileName(hf->ha, pFileEntry, szPseudoName);
 
-                // If the caller wants to copy the file name, do it
-                if(szFileName != NULL)
-                    strcpy(szFileName, szPseudoName);
-                return ERROR_SUCCESS;
-            }
+            // If the caller wants to copy the file name, do it
+            if(szFileName != NULL)
+                strcpy(szFileName, szPseudoName);
+            return ERROR_SUCCESS;
+        }
+    }
+    return ERROR_CAN_NOT_COMPLETE;
+}
+
+// Can a nameless entry's first bytes be a known file type? Reads only the start of
+// its data, so it can rule an entry out cheaply. An entry it doesn't rule out still
+// needs the normal full read: fakes can copy the start of a real file.
+// Mirrors the full read path in SFileReadFile.cpp for the cases it handles.
+bool EntryCannotHaveKnownHeader(HANDLE hFile)
+{
+    TMPQFile * hf = (TMPQFile *)hFile;
+    TMPQArchive * ha = hf->ha;
+    TFileEntry * pFileEntry = hf->pFileEntry;
+    DWORD dwFlags = pFileEntry->dwFlags;
+    DWORD FirstBytes[2] = {0, 0};
+    BYTE Buffer[HEADER_PROBE_BYTES];
+    ULONGLONG RawFilePos;
+    DWORD dwRawSize, dwOutSize;
+    DWORD dwKey = hf->dwFileKey;
+
+    if(hf->pPatchInfo != NULL || (dwFlags & MPQ_FILE_IMPLODE) || hf->dwDataSize < sizeof(FirstBytes))
+        return false;
+
+    if(dwFlags & MPQ_FILE_SINGLE_UNIT)
+    {
+        RawFilePos = hf->RawFilePos;
+        dwOutSize = hf->dwDataSize;
+        dwRawSize = (dwFlags & MPQ_FILE_COMPRESS_MASK) ? pFileEntry->dwCmpSize : hf->dwDataSize;
+    }
+    else
+    {
+        dwOutSize = ((hf->dwDataSize < ha->dwSectorSize) ? hf->dwDataSize : ha->dwSectorSize);
+        dwRawSize = dwOutSize;
+        RawFilePos = CalculateRawSectorOffset(hf, 0);
+        if(dwFlags & MPQ_FILE_COMPRESS_MASK)
+        {
+            // Sets up the sector size and count that loading the offsets relies on
+            if(hf->pbFileSector == NULL && AllocateSectorBuffer(hf) != ERROR_SUCCESS)
+                return false;
+            if(hf->SectorOffsets == NULL && AllocateSectorOffsets(hf, true) != ERROR_SUCCESS)
+                return true;
+            if(hf->SectorOffsets == NULL)
+                return false;
+            dwKey = hf->dwFileKey;
+            dwRawSize = hf->SectorOffsets[1] - hf->SectorOffsets[0];
+            RawFilePos = CalculateRawSectorOffset(hf, hf->SectorOffsets[0]);
         }
     }
 
-    return ERROR_CAN_NOT_COMPLETE;
+    // The full read would fail on this as well
+    if((RawFilePos + dwRawSize) > ha->FileSize)
+        return true;
+
+    DWORD dwToRead = ((dwRawSize < (DWORD)sizeof(Buffer)) ? dwRawSize : (DWORD)sizeof(Buffer));
+    if(dwToRead < sizeof(FirstBytes) || !FileStream_Read(ha->pStream, &RawFilePos, Buffer, dwToRead))
+        return true;
+
+    if(dwFlags & MPQ_FILE_ENCRYPTED)
+    {
+        BSWAP_ARRAY32_UNSIGNED(Buffer, dwToRead);
+        if(!(dwFlags & MPQ_FILE_SINGLE_UNIT) && dwKey == 0)
+        {
+            dwKey = hf->dwFileKey = DetectFileKeyByContent(Buffer, dwOutSize, hf->dwDataSize);
+            if(dwKey == 0)
+                return true;
+        }
+        DecryptMpqBlock(Buffer, dwToRead & ~3, dwKey);
+        BSWAP_ARRAY32_UNSIGNED(Buffer, dwToRead);
+    }
+
+    if((dwFlags & MPQ_FILE_COMPRESS) && dwRawSize < dwOutSize)
+    {
+        // Only plain zlib can be decoded from just the start of its data
+        if(Buffer[0] != MPQ_COMPRESSION_ZLIB)
+            return false;
+
+        z_stream z;
+        memset(&z, 0, sizeof(z));
+        z.next_in = Buffer + 1;
+        z.avail_in = dwToRead - 1;
+        z.next_out = (Bytef *)FirstBytes;
+        z.avail_out = sizeof(FirstBytes);
+        if(inflateInit(&z) != Z_OK)
+            return false;
+        int nResult = inflate(&z, Z_SYNC_FLUSH);
+        bool bGotHeader = (z.avail_out == 0) && (nResult == Z_OK || nResult == Z_STREAM_END || nResult == Z_BUF_ERROR);
+        inflateEnd(&z);
+        if(!bGotHeader)
+            return true;
+    }
+    else
+    {
+        memcpy(FirstBytes, Buffer, sizeof(FirstBytes));
+    }
+
+    return FindExtensionForHeader(FirstBytes) == NULL;
 }
 
 bool WINAPI SFileGetFileName(HANDLE hFile, char * szFileName)
